@@ -1,0 +1,780 @@
+openapi: 3.1.0
+info:
+  title: Parto Guard (پرتو گشت) — Smart Guard Tour & Patrol SaaS API
+  version: 1.0.0
+  description: |
+    Multi-tenant REST API for **Parto Guard (پرتو گشت)**.
+    Supports strict per-tenant isolation (JWT / API Key + PostgreSQL RLS),
+    Anti-Fraud Patrol Verification (Geofencing, Mock GPS blocking, HMAC-signed QR/Barcode/NFC,
+    Server-side monotonic uptime time-sync), Offline Batch Synchronization, Printable QR/Code128 PDF Labels,
+    Dual Outdoor/Indoor Mapping, Cafe Bazaar & Myket billing receipt verification, and Outbound Webhooks.
+  contact:
+    name: Parto Guard Architecture Team
+servers:
+  - url: http://localhost:4000/api/v1
+    description: Local Development Server
+  - url: https://api.partoguard.ir/api/v1
+    description: Production API
+
+tags:
+  - name: Health
+  - name: Auth
+  - name: Tenants
+  - name: Sites & Floor Plans
+  - name: Checkpoints & Labels
+  - name: Routes & Shifts
+  - name: Patrols & Anti-Fraud Sync
+  - name: Incidents & SOS
+  - name: Subscriptions & Market Billing
+  - name: Webhooks & Feature Flags
+  - name: Reports & Audit Logs
+
+security:
+  - BearerAuth: []
+  - ApiKeyAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Health]
+      summary: Service liveness and PostGIS/Redis readiness probe
+      security: []
+      responses:
+        '200':
+          description: System healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  serverTimeUtc: { type: string, format: date-time }
+                  postgis: { type: boolean }
+                  redis: { type: boolean }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate user (email or Iranian mobile phone + password)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              properties:
+                tenantSlug:
+                  type: string
+                  description: Required for tenant-scoped users; omit for SUPER_ADMIN
+                  example: pars-industrial-demo
+                identifier:
+                  type: string
+                  description: Email address or phone number (+989...)
+                  example: guard@pars-demo.ir
+                password:
+                  type: string
+                  format: password
+                deviceId:
+                  type: string
+      responses:
+        '200':
+          description: JWT access and refresh token pair
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+        '401':
+          $ref: '#/components/responses/UnauthorizedError'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate refresh token and issue new access token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken: { type: string }
+      responses:
+        '200':
+          description: Refreshed token pair
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+
+  /auth/server-time:
+    get:
+      tags: [Auth]
+      summary: Authoritative server UTC & Jalali timestamp for client clock calibration
+      responses:
+        '200':
+          description: Server time payload
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  serverTimeUtc: { type: string, format: date-time }
+                  serverEpochMs: { type: integer, format: int64 }
+                  timezone: { type: string, example: Asia/Tehran }
+
+  /sites:
+    get:
+      tags: [Sites & Floor Plans]
+      summary: List all active sites for the current tenant
+      responses:
+        '200':
+          description: Paginated list of sites
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Site' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+    post:
+      tags: [Sites & Floor Plans]
+      summary: Create a new site (enforces subscription max_sites limit)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSiteRequest'
+      responses:
+        '201':
+          description: Created site
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Site'
+        '402':
+          $ref: '#/components/responses/PlanLimitExceeded'
+
+  /sites/{siteId}/floor-plans:
+    post:
+      tags: [Sites & Floor Plans]
+      summary: Upload indoor floor plan (PNG/JPG/SVG/PDF converted to raster image)
+      parameters:
+        - name: siteId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file, name]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                name: { type: string }
+                buildingName: { type: string }
+                floorLabel: { type: string }
+                scaleMetersPerPixel: { type: number }
+      responses:
+        '201':
+          description: Floor plan uploaded and processed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FloorPlan'
+
+  /checkpoints:
+    get:
+      tags: [Checkpoints & Labels]
+      summary: List checkpoints filtered by site or floor plan
+      parameters:
+        - name: siteId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: floorPlanId
+          in: query
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: List of checkpoints
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Checkpoint' }
+    post:
+      tags: [Checkpoints & Labels]
+      summary: Create checkpoint with auto-generated HMAC-signed QR & Code128 barcode
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateCheckpointRequest'
+      responses:
+        '201':
+          description: Checkpoint created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Checkpoint'
+        '402':
+          $ref: '#/components/responses/PlanLimitExceeded'
+
+  /checkpoints/{checkpointId}/floor-pin:
+    patch:
+      tags: [Checkpoints & Labels]
+      summary: Update normalized indoor (floorX, floorY) coordinates on a floor plan
+      parameters:
+        - name: checkpointId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [floorPlanId, floorX, floorY]
+              properties:
+                floorPlanId: { type: string, format: uuid }
+                floorX: { type: number, minimum: 0, maximum: 1 }
+                floorY: { type: number, minimum: 0, maximum: 1 }
+      responses:
+        '200':
+          description: Pin updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Checkpoint'
+
+  /labels/export-pdf:
+    post:
+      tags: [Checkpoints & Labels]
+      summary: Generate printable PDF sheets (A4 Grid or Thermal 50x30mm / 80mm roll)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [checkpointIds, template]
+              properties:
+                checkpointIds:
+                  type: array
+                  minItems: 1
+                  items: { type: string, format: uuid }
+                template:
+                  type: string
+                  enum: [A4_GRID_2x5, A4_GRID_3x7, THERMAL_50x30MM, THERMAL_80MM]
+                includeBarcode:
+                  type: boolean
+                  default: true
+                includeQr:
+                  type: boolean
+                  default: true
+                showCuttingGuides:
+                  type: boolean
+                  default: true
+      responses:
+        '200':
+          description: Binary PDF stream
+          content:
+            application/pdf:
+              schema:
+                type: string
+                format: binary
+
+  /shifts/active-for-guard:
+    get:
+      tags: [Routes & Shifts]
+      summary: Fetch currently active shift, ordered route checkpoints, and offline bundle for the authenticated guard
+      responses:
+        '200':
+          description: Active shift & offline cache payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuardActiveShiftBundle'
+
+  /patrols/sync-batch:
+    post:
+      tags: [Patrols & Anti-Fraud Sync]
+      summary: Idempotent ingestion of one or more patrol scans (online real-time or offline IndexedDB queue)
+      description: |
+        Evaluates every queued scan against the Anti-Fraud Engine:
+        1. HMAC QR / Barcode / NFC tag verification
+        2. PostGIS / Haversine geofence check against checkpoint coordinates & radius
+        3. Native Android mock-location flag enforcement
+        4. Monotonic uptime delta & clock-skew reconstruction
+        5. Live watermarked photo requirement verification
+        Emits `checkpoint.scanned` and (if flagged/rejected) `fraud.detected` webhooks.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PatrolBatchSyncRequest'
+      responses:
+        '200':
+          description: Per-item verification results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PatrolBatchSyncResponse'
+
+  /incidents:
+    post:
+      tags: [Incidents & SOS]
+      summary: Report a field incident or SOS panic alert (supports offline clientEventId idempotency)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateIncidentRequest'
+      responses:
+        '201':
+          description: Incident recorded and webhooks dispatched
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Incident'
+
+  /subscriptions/current:
+    get:
+      tags: [Subscriptions & Market Billing]
+      summary: Get active license status, quota usage, and expiration date for current tenant
+      responses:
+        '200':
+          description: Current subscription & usage snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LicenseStatusResponse'
+
+  /billing/verify/bazaar:
+    post:
+      tags: [Subscriptions & Market Billing]
+      summary: Verify Cafe Bazaar (Poolakey) in-app subscription purchase token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarketReceiptVerifyRequest'
+      responses:
+        '200':
+          description: Receipt validated and tenant license updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LicenseStatusResponse'
+
+  /billing/verify/myket:
+    post:
+      tags: [Subscriptions & Market Billing]
+      summary: Verify Myket in-app subscription purchase token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MarketReceiptVerifyRequest'
+      responses:
+        '200':
+          description: Receipt validated and tenant license updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LicenseStatusResponse'
+
+  /webhooks:
+    get:
+      tags: [Webhooks & Feature Flags]
+      summary: List configured outbound webhooks for current tenant
+      responses:
+        '200':
+          description: Tenant webhook list
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Webhook' }
+    post:
+      tags: [Webhooks & Feature Flags]
+      summary: Register outbound webhook with HMAC-SHA256 signing secret
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWebhookRequest'
+      responses:
+        '201':
+          description: Webhook created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Webhook'
+
+  /feature-flags:
+    get:
+      tags: [Webhooks & Feature Flags]
+      summary: Resolve merged global + tenant-override feature flags
+      responses:
+        '200':
+          description: Resolved feature flags map
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties:
+                  type: object
+                  properties:
+                    isEnabled: { type: boolean }
+                    config: { type: object }
+
+  /reports/compliance:
+    get:
+      tags: [Reports & Audit Logs]
+      summary: Patrol compliance %, missed checkpoints, and guard performance metrics (JSON/PDF/XLSX)
+      parameters:
+        - name: fromJalali
+          in: query
+          schema: { type: string, example: '1405/10/01' }
+        - name: toJalali
+          in: query
+          schema: { type: string, example: '1405/10/30' }
+        - name: siteId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: format
+          in: query
+          schema: { type: string, enum: [json, pdf, xlsx], default: json }
+      responses:
+        '200':
+          description: Compliance report response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  compliancePercentage: { type: number }
+                  totalExpectedScans: { type: integer }
+                  verifiedScans: { type: integer }
+                  flaggedScans: { type: integer }
+                  missedCheckpoints: { type: integer }
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+
+  responses:
+    UnauthorizedError:
+      description: Missing or invalid credentials
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PlanLimitExceeded:
+      description: Tenant subscription plan quota exceeded
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        statusCode: { type: integer }
+        code: { type: string, example: PLAN_LIMIT_EXCEEDED }
+        message: { type: string }
+        requestId: { type: string }
+
+    PaginationMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        limit: { type: integer }
+        total: { type: integer }
+
+    AuthTokenResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        expiresInSeconds: { type: integer }
+        user:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            tenantId: { type: [string, 'null'], format: uuid }
+            role: { type: string, enum: [SUPER_ADMIN, ORG_ADMIN, SUPERVISOR, GUARD] }
+            fullName: { type: string }
+
+    Site:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        tenantId: { type: string, format: uuid }
+        name: { type: string }
+        code: { type: string }
+        address: { type: [string, 'null'] }
+        latitude: { type: [number, 'null'] }
+        longitude: { type: [number, 'null'] }
+        defaultGeofenceMeter: { type: integer }
+        isActive: { type: boolean }
+
+    CreateSiteRequest:
+      type: object
+      required: [name, code]
+      properties:
+        name: { type: string }
+        code: { type: string }
+        address: { type: string }
+        latitude: { type: number }
+        longitude: { type: number }
+        defaultGeofenceMeter: { type: integer, minimum: 5, maximum: 5000, default: 35 }
+
+    FloorPlan:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        siteId: { type: string, format: uuid }
+        name: { type: string }
+        buildingName: { type: [string, 'null'] }
+        floorLabel: { type: [string, 'null'] }
+        imageUrl: { type: string }
+        imageWidthPx: { type: integer }
+        imageHeightPx: { type: integer }
+
+    Checkpoint:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        siteId: { type: string, format: uuid }
+        floorPlanId: { type: [string, 'null'], format: uuid }
+        code: { type: string }
+        title: { type: string }
+        zone: { type: [string, 'null'] }
+        checkpointType: { type: string, enum: [OUTDOOR, INDOOR, HYBRID] }
+        latitude: { type: [number, 'null'] }
+        longitude: { type: [number, 'null'] }
+        geofenceRadiusMeters: { type: integer }
+        floorX: { type: [number, 'null'] }
+        floorY: { type: [number, 'null'] }
+        nfcUid: { type: [string, 'null'] }
+        qrPayloadToken: { type: string }
+        barcodeValue: { type: string }
+        requireNfc: { type: boolean }
+        requireGeofence: { type: boolean }
+        requireLivePhoto: { type: boolean }
+        blockMockLocation: { type: boolean }
+
+    CreateCheckpointRequest:
+      type: object
+      required: [siteId, code, title]
+      properties:
+        siteId: { type: string, format: uuid }
+        floorPlanId: { type: string, format: uuid }
+        code: { type: string }
+        title: { type: string }
+        zone: { type: string }
+        checkpointType: { type: string, enum: [OUTDOOR, INDOOR, HYBRID], default: OUTDOOR }
+        latitude: { type: number }
+        longitude: { type: number }
+        geofenceRadiusMeters: { type: integer, default: 35 }
+        floorX: { type: number, minimum: 0, maximum: 1 }
+        floorY: { type: number, minimum: 0, maximum: 1 }
+        nfcUid: { type: string }
+        requireNfc: { type: boolean, default: false }
+        requireGeofence: { type: boolean, default: true }
+        requireLivePhoto: { type: boolean, default: false }
+        blockMockLocation: { type: boolean, default: true }
+
+    GuardActiveShiftBundle:
+      type: object
+      properties:
+        serverTimeUtc: { type: string, format: date-time }
+        shift:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            title: { type: string }
+            jalaliDate: { type: string }
+            startsAt: { type: string, format: date-time }
+            endsAt: { type: string, format: date-time }
+            expectedRounds: { type: integer }
+        checkpoints:
+          type: array
+          items: { $ref: '#/components/schemas/Checkpoint' }
+
+    PatrolBatchSyncRequest:
+      type: object
+      required: [deviceCurrentUptimeMs, scans]
+      properties:
+        deviceCurrentUptimeMs:
+          type: integer
+          format: int64
+          description: Current monotonic device uptime in ms at sync time (elapsedRealtime on Android)
+        scans:
+          type: array
+          minItems: 1
+          maxItems: 200
+          items:
+            type: object
+            required: [clientEventId, scanMethod, scannedPayload, deviceScannedAt]
+            properties:
+              clientEventId: { type: string, format: uuid }
+              shiftId: { type: string, format: uuid }
+              scanMethod: { type: string, enum: [QR, BARCODE, NFC] }
+              scannedPayload:
+                type: string
+                description: Signed QR string, Code128 value, or NFC tag UID
+              deviceScannedAt: { type: string, format: date-time }
+              deviceUptimeMs:
+                type: integer
+                format: int64
+                description: Monotonic uptime recorded when guard scanned checkpoint offline
+              latitude: { type: number }
+              longitude: { type: number }
+              gpsAccuracyMeters: { type: number }
+              isMockLocationDetected: { type: boolean, default: false }
+              photoBase64:
+                type: string
+                description: Compressed watermarked live camera JPEG (base64)
+              notes: { type: string }
+
+    PatrolBatchSyncResponse:
+      type: object
+      properties:
+        serverTimeUtc: { type: string, format: date-time }
+        results:
+          type: array
+          items:
+            type: object
+            properties:
+              clientEventId: { type: string, format: uuid }
+              patrolLogId: { type: [string, 'null'], format: uuid }
+              duplicate: { type: boolean }
+              verificationStatus: { type: string, enum: [VERIFIED, FLAGGED, REJECTED] }
+              distanceFromCheckpointMeters: { type: [number, 'null'] }
+              fraudFlags:
+                type: array
+                items: { type: string }
+
+    CreateIncidentRequest:
+      type: object
+      required: [clientEventId, siteId, incidentType, severity, title, reportedAt]
+      properties:
+        clientEventId: { type: string, format: uuid }
+        siteId: { type: string, format: uuid }
+        shiftId: { type: string, format: uuid }
+        checkpointId: { type: string, format: uuid }
+        floorPlanId: { type: string, format: uuid }
+        incidentType: { type: string, enum: [SECURITY, SAFETY, MAINTENANCE, SOS_PANIC, OTHER] }
+        severity: { type: string, enum: [LOW, MEDIUM, HIGH, CRITICAL] }
+        title: { type: string }
+        description: { type: string }
+        latitude: { type: number }
+        longitude: { type: number }
+        floorX: { type: number }
+        floorY: { type: number }
+        photoUrls:
+          type: array
+          items: { type: string }
+        voiceNoteUrl: { type: string }
+        reportedAt: { type: string, format: date-time }
+
+    Incident:
+      allOf:
+        - $ref: '#/components/schemas/CreateIncidentRequest'
+        - type: object
+          properties:
+            id: { type: string, format: uuid }
+            status: { type: string, enum: [OPEN, ACKNOWLEDGED, IN_PROGRESS, RESOLVED, CLOSED] }
+
+    LicenseStatusResponse:
+      type: object
+      properties:
+        planCode: { type: string }
+        planName: { type: string }
+        provider: { type: string, enum: [MANUAL, CAFE_BAZAAR, MYKET, ZARINPAL, STRIPE] }
+        status: { type: string, enum: [TRIAL, ACTIVE, GRACE_PERIOD, EXPIRED, CANCELLED, SUSPENDED] }
+        expiresAt: { type: string, format: date-time }
+        limits:
+          type: object
+          properties:
+            maxGuards: { type: integer }
+            maxCheckpoints: { type: integer }
+            maxSites: { type: integer }
+        usage:
+          type: object
+          properties:
+            guards: { type: integer }
+            checkpoints: { type: integer }
+            sites: { type: integer }
+
+    MarketReceiptVerifyRequest:
+      type: object
+      required: [sku, purchaseToken, packageName]
+      properties:
+        sku: { type: string, example: parto_pro_monthly }
+        purchaseToken: { type: string }
+        orderId: { type: string }
+        packageName: { type: string, example: ir.partoguard.app }
+
+    Webhook:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        targetUrl: { type: string, format: uri }
+        subscribedEvents:
+          type: array
+          items:
+            type: string
+            enum: [CHECKPOINT_SCANNED, PATROL_MISSED, FRAUD_DETECTED, INCIDENT_REPORTED, SOS_TRIGGERED]
+        isActive: { type: boolean }
+
+    CreateWebhookRequest:
+      type: object
+      required: [name, targetUrl, subscribedEvents]
+      properties:
+        name: { type: string }
+        targetUrl: { type: string, format: uri }
+        subscribedEvents:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            enum: [CHECKPOINT_SCANNED, PATROL_MISSED, FRAUD_DETECTED, INCIDENT_REPORTED, SOS_TRIGGERED]
+        customHeaders:
+          type: object
+          additionalProperties: { type: string }

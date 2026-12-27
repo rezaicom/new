@@ -1,0 +1,720 @@
+// ==============================================================================
+// Parto Guard (پرتو گشت) — Multi-Tenant PostgreSQL + PostGIS Prisma Schema
+// ==============================================================================
+// Isolation strategy:
+//   1. Shared database with `tenant_id` on every tenant-owned table
+//   2. PostgreSQL Row-Level Security (RLS) enforced at DB layer via `parto_app` role
+//   3. PostGIS `geography(Point, 4326)` columns auto-synced from lat/lng triggers
+// ==============================================================================
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  directUrl  = env("DIRECT_DATABASE_URL")
+  extensions = [uuidOssp(map: "uuid-ossp"), pgcrypto, postgis, btree_gist]
+}
+
+// ------------------------------------------------------------------------------
+// Enums
+// ------------------------------------------------------------------------------
+
+enum TenantStatus {
+  TRIAL
+  ACTIVE
+  SUSPENDED
+  CANCELLED
+}
+
+enum UserRole {
+  SUPER_ADMIN
+  ORG_ADMIN
+  SUPERVISOR
+  GUARD
+}
+
+enum CheckpointType {
+  OUTDOOR
+  INDOOR
+  HYBRID
+}
+
+enum ShiftStatus {
+  SCHEDULED
+  ACTIVE
+  COMPLETED
+  MISSED
+  CANCELLED
+}
+
+enum ScanMethod {
+  QR
+  BARCODE
+  NFC
+  MANUAL_OVERRIDE
+}
+
+enum PatrolVerificationStatus {
+  VERIFIED
+  FLAGGED
+  REJECTED
+}
+
+enum IncidentType {
+  SECURITY
+  SAFETY
+  MAINTENANCE
+  SOS_PANIC
+  OTHER
+}
+
+enum IncidentSeverity {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum IncidentStatus {
+  OPEN
+  ACKNOWLEDGED
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum SubscriptionProvider {
+  MANUAL
+  CAFE_BAZAAR
+  MYKET
+  ZARINPAL
+  STRIPE
+}
+
+enum SubscriptionStatus {
+  TRIAL
+  ACTIVE
+  GRACE_PERIOD
+  EXPIRED
+  CANCELLED
+  SUSPENDED
+}
+
+enum BillingTransactionStatus {
+  PENDING
+  VERIFIED
+  FAILED
+  REFUNDED
+}
+
+enum WebhookEvent {
+  CHECKPOINT_SCANNED
+  PATROL_MISSED
+  FRAUD_DETECTED
+  INCIDENT_REPORTED
+  SOS_TRIGGERED
+}
+
+enum WebhookDeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+  DEAD_LETTER
+}
+
+// ------------------------------------------------------------------------------
+// 1. Tenants (Multi-Tenant Root)
+// ------------------------------------------------------------------------------
+
+model Tenant {
+  id                  String       @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  name                String       @db.VarChar(180)
+  legalName           String?      @map("legal_name") @db.VarChar(255)
+  slug                String       @unique @db.VarChar(100)
+  logoUrl             String?      @map("logo_url") @db.Text
+  status              TenantStatus @default(TRIAL)
+  defaultLocale       String       @default("fa") @map("default_locale") @db.VarChar(10)
+  timezone            String       @default("Asia/Tehran") @db.VarChar(64)
+  // Per-tenant HMAC key (encrypted at rest using CRYPTO_MASTER_KEY) for tamper-resistant QR labels
+  qrSigningKeyEnc     String       @map("qr_signing_key_enc") @db.Text
+  // Default anti-fraud policy JSON (geofence radius, live camera, mock GPS block, max clock skew)
+  antiFraudPolicyJson Json         @default("{}") @map("anti_fraud_policy_json")
+  settingsJson        Json         @default("{}") @map("settings_json")
+  createdAt           DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt           DateTime?    @map("deleted_at") @db.Timestamptz(6)
+
+  users               User[]
+  apiKeys             ApiKey[]
+  sites               Site[]
+  floorPlans          FloorPlan[]
+  checkpoints         Checkpoint[]
+  routes              Route[]
+  routeCheckpoints    RouteCheckpoint[]
+  shifts              Shift[]
+  patrolLogs          PatrolLog[]
+  incidents           Incident[]
+  subscriptions       Subscription[]
+  billingTransactions BillingTransaction[]
+  webhooks            Webhook[]
+  webhookDeliveries   WebhookDelivery[]
+  featureFlags        FeatureFlag[]
+  auditLogs           AuditLog[]
+
+  @@index([status])
+  @@map("tenants")
+}
+
+// ------------------------------------------------------------------------------
+// 2. Users, Refresh Tokens & External API Keys (RBAC)
+// ------------------------------------------------------------------------------
+
+model User {
+  id           String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId     String?   @map("tenant_id") @db.Uuid
+  role         UserRole
+  fullName     String    @map("full_name") @db.VarChar(180)
+  email        String?   @db.VarChar(255)
+  phone        String?   @db.VarChar(32)
+  employeeCode String?   @map("employee_code") @db.VarChar(64)
+  passwordHash String    @map("password_hash") @db.Text
+  avatarUrl    String?   @map("avatar_url") @db.Text
+  isActive     Boolean   @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at") @db.Timestamptz(6)
+  metadataJson Json      @default("{}") @map("metadata_json")
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt    DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt    DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  tenant               Tenant?        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  refreshTokens        RefreshToken[]
+  assignedShifts       Shift[]        @relation("ShiftGuard")
+  patrolLogs           PatrolLog[]    @relation("PatrolGuard")
+  reportedIncidents    Incident[]     @relation("IncidentGuard")
+  acknowledgedIncidents Incident[]    @relation("IncidentAcknowledger")
+  resolvedIncidents    Incident[]     @relation("IncidentResolver")
+  createdApiKeys       ApiKey[]       @relation("ApiKeyCreator")
+  auditLogs            AuditLog[]     @relation("AuditActorUser")
+
+  @@unique([tenantId, email])
+  @@unique([tenantId, phone])
+  @@unique([tenantId, employeeCode])
+  @@index([tenantId, role, isActive])
+  @@map("users")
+}
+
+model RefreshToken {
+  id         String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  userId     String    @map("user_id") @db.Uuid
+  tenantId   String?   @map("tenant_id") @db.Uuid
+  tokenHash  String    @unique @map("token_hash") @db.VarChar(128)
+  deviceId   String?   @map("device_id") @db.VarChar(128)
+  userAgent  String?   @map("user_agent") @db.Text
+  ipAddress  String?   @map("ip_address") @db.VarChar(64)
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(6)
+  revokedAt  DateTime? @map("revoked_at") @db.Timestamptz(6)
+  createdAt  DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@index([tenantId])
+  @@map("refresh_tokens")
+}
+
+model ApiKey {
+  id          String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId    String    @map("tenant_id") @db.Uuid
+  createdById String?   @map("created_by_id") @db.Uuid
+  name        String    @db.VarChar(120)
+  keyPrefix   String    @map("key_prefix") @db.VarChar(24)
+  keyHash     String    @unique @map("key_hash") @db.VarChar(128)
+  scopes      String[]  @default([])
+  rateLimitPm Int       @default(120) @map("rate_limit_pm")
+  isActive    Boolean   @default(true) @map("is_active")
+  lastUsedAt  DateTime? @map("last_used_at") @db.Timestamptz(6)
+  expiresAt   DateTime? @map("expires_at") @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  createdBy User?      @relation("ApiKeyCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  auditLogs AuditLog[] @relation("AuditActorApiKey")
+
+  @@index([tenantId, isActive])
+  @@map("api_keys")
+}
+
+// ------------------------------------------------------------------------------
+// 3. Sites & Indoor Floor Plans (Dual Mapping System)
+// ------------------------------------------------------------------------------
+
+model Site {
+  id                   String                                  @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId             String                                  @map("tenant_id") @db.Uuid
+  name                 String                                  @db.VarChar(180)
+  code                 String                                  @db.VarChar(64)
+  address              String?                                 @db.Text
+  latitude             Float?                                  @db.DoublePrecision
+  longitude            Float?                                  @db.DoublePrecision
+  location             Unsupported("geography(Point, 4326)")?
+  defaultGeofenceMeter Int                                     @default(35) @map("default_geofence_meter")
+  timezone             String                                  @default("Asia/Tehran") @db.VarChar(64)
+  isActive             Boolean                                 @default(true) @map("is_active")
+  metadataJson         Json                                    @default("{}") @map("metadata_json")
+  createdAt            DateTime                                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime                                @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt            DateTime?                               @map("deleted_at") @db.Timestamptz(6)
+
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  floorPlans  FloorPlan[]
+  checkpoints Checkpoint[]
+  routes      Route[]
+  shifts      Shift[]
+  patrolLogs  PatrolLog[]
+  incidents   Incident[]
+
+  @@unique([tenantId, code])
+  @@index([tenantId, isActive])
+  @@map("sites")
+}
+
+model FloorPlan {
+  id                  String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId            String    @map("tenant_id") @db.Uuid
+  siteId              String    @map("site_id") @db.Uuid
+  name                String    @db.VarChar(180)
+  buildingName        String?   @map("building_name") @db.VarChar(120)
+  floorLabel          String?   @map("floor_label") @db.VarChar(64)
+  sortOrder           Int       @default(0) @map("sort_order")
+  imageUrl            String    @map("image_url") @db.Text
+  originalMimeType    String    @map("original_mime_type") @db.VarChar(100)
+  imageWidthPx        Int       @map("image_width_px")
+  imageHeightPx       Int       @map("image_height_px")
+  scaleMetersPerPixel Float?    @map("scale_meters_per_pixel") @db.DoublePrecision
+  isActive            Boolean   @default(true) @map("is_active")
+  createdAt           DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt           DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  tenant      Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  site        Site         @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  checkpoints Checkpoint[]
+  incidents   Incident[]
+
+  @@index([tenantId, siteId, sortOrder])
+  @@map("floor_plans")
+}
+
+// ------------------------------------------------------------------------------
+// 4. Checkpoints (QR / Code128 / NFC + Outdoor GPS + Indoor X/Y + Anti-Fraud)
+// ------------------------------------------------------------------------------
+
+model Checkpoint {
+  id                   String                                  @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId             String                                  @map("tenant_id") @db.Uuid
+  siteId               String                                  @map("site_id") @db.Uuid
+  floorPlanId          String?                                 @map("floor_plan_id") @db.Uuid
+  code                 String                                  @db.VarChar(64)
+  title                String                                  @db.VarChar(180)
+  description          String?                                 @db.Text
+  zone                 String?                                 @db.VarChar(120)
+  checkpointType       CheckpointType                          @default(OUTDOOR) @map("checkpoint_type")
+  // Outdoor GPS coordinates
+  latitude             Float?                                  @db.DoublePrecision
+  longitude            Float?                                  @db.DoublePrecision
+  location             Unsupported("geography(Point, 4326)")?
+  geofenceRadiusMeters Int                                     @default(35) @map("geofence_radius_meters")
+  // Indoor floor-plan relative normalized coordinates in [0.0, 1.0]
+  floorX               Float?                                  @map("floor_x") @db.DoublePrecision
+  floorY               Float?                                  @map("floor_y") @db.DoublePrecision
+  // Multi-factor tag credentials
+  nfcUid               String?                                 @map("nfc_uid") @db.VarChar(128)
+  qrPayloadToken       String                                  @map("qr_payload_token") @db.VarChar(255)
+  barcodeValue         String                                  @map("barcode_value") @db.VarChar(64)
+  qrVersion            Int                                     @default(1) @map("qr_version")
+  // Per-checkpoint anti-fraud rules
+  requireNfc           Boolean                                 @default(false) @map("require_nfc")
+  requireQrOrBarcode   Boolean                                 @default(true) @map("require_qr_or_barcode")
+  requireGeofence      Boolean                                 @default(true) @map("require_geofence")
+  requireLivePhoto     Boolean                                 @default(false) @map("require_live_photo")
+  blockMockLocation    Boolean                                 @default(true) @map("block_mock_location")
+  isActive             Boolean                                 @default(true) @map("is_active")
+  createdAt            DateTime                                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime                                @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt            DateTime?                               @map("deleted_at") @db.Timestamptz(6)
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  site             Site              @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  floorPlan        FloorPlan?        @relation(fields: [floorPlanId], references: [id], onDelete: SetNull)
+  routeCheckpoints RouteCheckpoint[]
+  patrolLogs       PatrolLog[]
+  incidents        Incident[]
+
+  @@unique([tenantId, code])
+  @@unique([tenantId, nfcUid])
+  @@unique([tenantId, barcodeValue])
+  @@unique([tenantId, qrPayloadToken])
+  @@index([tenantId, siteId, isActive])
+  @@index([tenantId, floorPlanId])
+  @@map("checkpoints")
+}
+
+// ------------------------------------------------------------------------------
+// 5. Patrol Routes & Ordered/Unordered Sequences
+// ------------------------------------------------------------------------------
+
+model Route {
+  id                       String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId                 String    @map("tenant_id") @db.Uuid
+  siteId                   String    @map("site_id") @db.Uuid
+  name                     String    @db.VarChar(180)
+  description              String?   @db.Text
+  isOrdered                Boolean   @default(true) @map("is_ordered")
+  estimatedDurationMinutes Int       @default(30) @map("estimated_duration_minutes")
+  isActive                 Boolean   @default(true) @map("is_active")
+  createdAt                DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                DateTime  @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt                DateTime? @map("deleted_at") @db.Timestamptz(6)
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  site             Site              @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  routeCheckpoints RouteCheckpoint[]
+  shifts           Shift[]
+  patrolLogs       PatrolLog[]
+
+  @@index([tenantId, siteId, isActive])
+  @@map("routes")
+}
+
+model RouteCheckpoint {
+  id              String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId        String   @map("tenant_id") @db.Uuid
+  routeId         String   @map("route_id") @db.Uuid
+  checkpointId    String   @map("checkpoint_id") @db.Uuid
+  sequenceOrder   Int      @map("sequence_order")
+  minDwellSeconds Int      @default(0) @map("min_dwell_seconds")
+  maxGapMinutes   Int?     @map("max_gap_minutes")
+  isMandatory     Boolean  @default(true) @map("is_mandatory")
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  route      Route      @relation(fields: [routeId], references: [id], onDelete: Cascade)
+  checkpoint Checkpoint @relation(fields: [checkpointId], references: [id], onDelete: Cascade)
+
+  @@unique([routeId, sequenceOrder])
+  @@unique([routeId, checkpointId, sequenceOrder])
+  @@index([tenantId, routeId])
+  @@map("route_checkpoints")
+}
+
+// ------------------------------------------------------------------------------
+// 6. Shifts & Schedules (Jalali + UTC Timestamps + Recurrence)
+// ------------------------------------------------------------------------------
+
+model Shift {
+  id                          String      @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId                    String      @map("tenant_id") @db.Uuid
+  siteId                      String      @map("site_id") @db.Uuid
+  routeId                     String      @map("route_id") @db.Uuid
+  assignedGuardId             String?     @map("assigned_guard_id") @db.Uuid
+  title                       String      @db.VarChar(180)
+  // Jalali (Shamsi) calendar date string formatted YYYY/MM/DD e.g. "1405/10/06"
+  jalaliDate                  String      @map("jalali_date") @db.VarChar(16)
+  startsAt                    DateTime    @map("starts_at") @db.Timestamptz(6)
+  endsAt                      DateTime    @map("ends_at") @db.Timestamptz(6)
+  recurrenceRule              String?     @map("recurrence_rule") @db.VarChar(255)
+  gracePeriodMinutes          Int         @default(10) @map("grace_period_minutes")
+  missedAlertThresholdMinutes Int         @default(15) @map("missed_alert_threshold_minutes")
+  expectedRounds              Int         @default(1) @map("expected_rounds")
+  status                      ShiftStatus @default(SCHEDULED)
+  notes                       String?     @db.Text
+  createdAt                   DateTime    @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt                   DateTime    @updatedAt @map("updated_at") @db.Timestamptz(6)
+  deletedAt                   DateTime?   @map("deleted_at") @db.Timestamptz(6)
+
+  tenant        Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  site          Site        @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  route         Route       @relation(fields: [routeId], references: [id], onDelete: Restrict)
+  assignedGuard User?       @relation("ShiftGuard", fields: [assignedGuardId], references: [id], onDelete: SetNull)
+  patrolLogs    PatrolLog[]
+  incidents     Incident[]
+
+  @@index([tenantId, status, startsAt])
+  @@index([tenantId, assignedGuardId, startsAt])
+  @@index([tenantId, jalaliDate])
+  @@map("shifts")
+}
+
+// ------------------------------------------------------------------------------
+// 7. Patrol Logs (Anti-Fraud Engine + Offline Idempotent Sync)
+// ------------------------------------------------------------------------------
+
+model PatrolLog {
+  id                     String                                  @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId               String                                  @map("tenant_id") @db.Uuid
+  siteId                 String                                  @map("site_id") @db.Uuid
+  shiftId                String?                                 @map("shift_id") @db.Uuid
+  routeId                String?                                 @map("route_id") @db.Uuid
+  checkpointId           String                                  @map("checkpoint_id") @db.Uuid
+  guardId                String                                  @map("guard_id") @db.Uuid
+  // Client-generated UUID from IndexedDB ensuring idempotent offline batch retries
+  clientEventId          String                                  @map("client_event_id") @db.Uuid
+  roundNumber            Int                                     @default(1) @map("round_number")
+  scanMethod             ScanMethod                              @map("scan_method")
+  scannedTokenHash       String?                                 @map("scanned_token_hash") @db.VarChar(128)
+  // Anti-fraud server-side time synchronization fields
+  deviceScannedAt        DateTime                                @map("device_scanned_at") @db.Timestamptz(6)
+  serverReceivedAt       DateTime                                @default(now()) @map("server_received_at") @db.Timestamptz(6)
+  deviceUptimeMs         BigInt?                                 @map("device_uptime_ms")
+  batchSyncedUptimeMs    BigInt?                                 @map("batch_synced_uptime_ms")
+  reconstructedScanAt    DateTime?                               @map("reconstructed_scan_at") @db.Timestamptz(6)
+  clockSkewSeconds       Int                                     @default(0) @map("clock_skew_seconds")
+  syncedFromOffline      Boolean                                 @default(false) @map("synced_from_offline")
+  // Geofencing & Mock GPS detection
+  latitude               Float?                                  @db.DoublePrecision
+  longitude              Float?                                  @db.DoublePrecision
+  location               Unsupported("geography(Point, 4326)")?
+  gpsAccuracyMeters      Float?                                  @map("gps_accuracy_meters") @db.DoublePrecision
+  distanceFromCheckpoint Float?                                  @map("distance_from_checkpoint_meters") @db.DoublePrecision
+  isMockLocationDetected Boolean                                 @default(false) @map("is_mock_location_detected")
+  isGeofenceValid        Boolean                                 @default(true) @map("is_geofence_valid")
+  isTimeValid            Boolean                                 @default(true) @map("is_time_valid")
+  isSignatureValid       Boolean                                 @default(true) @map("is_signature_valid")
+  fraudFlags             String[]                                @default([]) @map("fraud_flags")
+  verificationStatus     PatrolVerificationStatus                @default(VERIFIED) @map("verification_status")
+  // Watermarked Live Camera Evidence
+  photoUrl               String?                                 @map("photo_url") @db.Text
+  photoWatermarkMeta     Json?                                   @map("photo_watermark_meta")
+  deviceInfoJson         Json                                    @default("{}") @map("device_info_json")
+  notes                  String?                                 @db.Text
+  createdAt              DateTime                                @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant     Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  site       Site       @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  shift      Shift?     @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  route      Route?     @relation(fields: [routeId], references: [id], onDelete: SetNull)
+  checkpoint Checkpoint @relation(fields: [checkpointId], references: [id], onDelete: Cascade)
+  guard      User       @relation("PatrolGuard", fields: [guardId], references: [id], onDelete: Restrict)
+
+  @@unique([tenantId, clientEventId])
+  @@index([tenantId, shiftId, deviceScannedAt])
+  @@index([tenantId, guardId, serverReceivedAt])
+  @@index([tenantId, checkpointId, serverReceivedAt])
+  @@index([tenantId, verificationStatus, serverReceivedAt])
+  @@map("patrol_logs")
+}
+
+// ------------------------------------------------------------------------------
+// 8. Incidents & SOS Panic Reports
+// ------------------------------------------------------------------------------
+
+model Incident {
+  id               String                                  @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId         String                                  @map("tenant_id") @db.Uuid
+  siteId           String                                  @map("site_id") @db.Uuid
+  shiftId          String?                                 @map("shift_id") @db.Uuid
+  checkpointId     String?                                 @map("checkpoint_id") @db.Uuid
+  floorPlanId      String?                                 @map("floor_plan_id") @db.Uuid
+  guardId          String                                  @map("guard_id") @db.Uuid
+  clientEventId    String                                  @map("client_event_id") @db.Uuid
+  incidentType     IncidentType                            @default(SECURITY) @map("incident_type")
+  severity         IncidentSeverity                        @default(MEDIUM)
+  status           IncidentStatus                          @default(OPEN)
+  title            String                                  @db.VarChar(200)
+  description      String?                                 @db.Text
+  latitude         Float?                                  @db.DoublePrecision
+  longitude        Float?                                  @db.DoublePrecision
+  location         Unsupported("geography(Point, 4326)")?
+  floorX           Float?                                  @map("floor_x") @db.DoublePrecision
+  floorY           Float?                                  @map("floor_y") @db.DoublePrecision
+  photoUrls        Json                                    @default("[]") @map("photo_urls")
+  voiceNoteUrl     String?                                 @map("voice_note_url") @db.Text
+  reportedAt       DateTime                                @map("reported_at") @db.Timestamptz(6)
+  serverReceivedAt DateTime                                @default(now()) @map("server_received_at") @db.Timestamptz(6)
+  acknowledgedById String?                                 @map("acknowledged_by_id") @db.Uuid
+  acknowledgedAt   DateTime?                               @map("acknowledged_at") @db.Timestamptz(6)
+  resolvedById     String?                                 @map("resolved_by_id") @db.Uuid
+  resolvedAt       DateTime?                               @map("resolved_at") @db.Timestamptz(6)
+  resolutionNotes  String?                                 @map("resolution_notes") @db.Text
+  createdAt        DateTime                                @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt        DateTime                                @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant         Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  site           Site        @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  shift          Shift?      @relation(fields: [shiftId], references: [id], onDelete: SetNull)
+  checkpoint     Checkpoint? @relation(fields: [checkpointId], references: [id], onDelete: SetNull)
+  floorPlan      FloorPlan?  @relation(fields: [floorPlanId], references: [id], onDelete: SetNull)
+  guard          User        @relation("IncidentGuard", fields: [guardId], references: [id], onDelete: Restrict)
+  acknowledgedBy User?       @relation("IncidentAcknowledger", fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  resolvedBy     User?       @relation("IncidentResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@unique([tenantId, clientEventId])
+  @@index([tenantId, status, severity, reportedAt])
+  @@index([tenantId, incidentType, reportedAt])
+  @@map("incidents")
+}
+
+// ------------------------------------------------------------------------------
+// 9. Subscriptions, Licensing & Iranian Market Billing (Cafe Bazaar / Myket)
+// ------------------------------------------------------------------------------
+
+model Subscription {
+  id                    String               @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId              String               @map("tenant_id") @db.Uuid
+  planCode              String               @map("plan_code") @db.VarChar(64)
+  planName              String               @map("plan_name") @db.VarChar(120)
+  provider              SubscriptionProvider @default(MANUAL)
+  status                SubscriptionStatus   @default(TRIAL)
+  maxGuards             Int                  @default(5) @map("max_guards")
+  maxCheckpoints        Int                  @default(25) @map("max_checkpoints")
+  maxSites              Int                  @default(2) @map("max_sites")
+  maxStorageMb          Int                  @default(1024) @map("max_storage_mb")
+  startsAt              DateTime             @map("starts_at") @db.Timestamptz(6)
+  expiresAt             DateTime             @map("expires_at") @db.Timestamptz(6)
+  autoRenew             Boolean              @default(false) @map("auto_renew")
+  // Cafe Bazaar Poolakey / Myket IAB external identifiers
+  externalSku           String?              @map("external_sku") @db.VarChar(128)
+  externalPurchaseToken String?              @map("external_purchase_token") @db.Text
+  externalOrderId       String?              @map("external_order_id") @db.VarChar(160)
+  lastVerifiedAt        DateTime?            @map("last_verified_at") @db.Timestamptz(6)
+  rawReceiptJson        Json                 @default("{}") @map("raw_receipt_json")
+  createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt             DateTime             @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant       Tenant               @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  transactions BillingTransaction[]
+
+  @@index([tenantId, status, expiresAt])
+  @@index([provider, externalOrderId])
+  @@map("subscriptions")
+}
+
+model BillingTransaction {
+  id                 String                   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId           String                   @map("tenant_id") @db.Uuid
+  subscriptionId     String?                  @map("subscription_id") @db.Uuid
+  provider           SubscriptionProvider
+  status             BillingTransactionStatus @default(PENDING)
+  amountIrr          BigInt                   @default(0) @map("amount_irr")
+  currency           String                   @default("IRR") @db.VarChar(8)
+  externalOrderId    String?                  @map("external_order_id") @db.VarChar(160)
+  purchaseTokenHash  String?                  @map("purchase_token_hash") @db.VarChar(128)
+  sku                String?                  @db.VarChar(128)
+  verificationOutput Json                     @default("{}") @map("verification_output")
+  verifiedAt         DateTime?                @map("verified_at") @db.Timestamptz(6)
+  createdAt          DateTime                 @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant       Tenant        @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, externalOrderId])
+  @@index([tenantId, createdAt])
+  @@map("billing_transactions")
+}
+
+// ------------------------------------------------------------------------------
+// 10. Webhooks & Outbound Delivery Log
+// ------------------------------------------------------------------------------
+
+model Webhook {
+  id                  String         @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId            String         @map("tenant_id") @db.Uuid
+  name                String         @db.VarChar(140)
+  targetUrl           String         @map("target_url") @db.Text
+  signingSecretEnc    String         @map("signing_secret_enc") @db.Text
+  subscribedEvents    WebhookEvent[] @map("subscribed_events")
+  customHeadersJson   Json           @default("{}") @map("custom_headers_json")
+  isActive            Boolean        @default(true) @map("is_active")
+  maxRetries          Int            @default(5) @map("max_retries")
+  timeoutMs           Int            @default(8000) @map("timeout_ms")
+  consecutiveFailures Int            @default(0) @map("consecutive_failures")
+  lastTriggeredAt     DateTime?      @map("last_triggered_at") @db.Timestamptz(6)
+  createdAt           DateTime       @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt           DateTime       @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant     Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId, isActive])
+  @@map("webhooks")
+}
+
+model WebhookDelivery {
+  id             String                @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId       String                @map("tenant_id") @db.Uuid
+  webhookId      String                @map("webhook_id") @db.Uuid
+  eventType      WebhookEvent          @map("event_type")
+  payloadJson    Json                  @map("payload_json")
+  status         WebhookDeliveryStatus @default(PENDING)
+  attemptCount   Int                   @default(0) @map("attempt_count")
+  responseStatus Int?                  @map("response_status")
+  responseBody   String?               @map("response_body") @db.Text
+  errorMessage   String?               @map("error_message") @db.Text
+  nextRetryAt    DateTime?             @map("next_retry_at") @db.Timestamptz(6)
+  deliveredAt    DateTime?             @map("delivered_at") @db.Timestamptz(6)
+  createdAt      DateTime              @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  webhook Webhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, webhookId, createdAt])
+  @@index([status, nextRetryAt])
+  @@map("webhook_deliveries")
+}
+
+// ------------------------------------------------------------------------------
+// 11. Feature Flags (Global Defaults + Per-Tenant Overrides)
+// ------------------------------------------------------------------------------
+
+model FeatureFlag {
+  id                String   @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  // NULL tenantId = global platform default; non-NULL = tenant-specific override
+  tenantId          String?  @map("tenant_id") @db.Uuid
+  flagKey           String   @map("flag_key") @db.VarChar(100)
+  isEnabled         Boolean  @default(false) @map("is_enabled")
+  rolloutPercentage Int      @default(100) @map("rollout_percentage")
+  configJson        Json     @default("{}") @map("config_json")
+  description       String?  @db.Text
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt         DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  tenant Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, flagKey])
+  @@index([flagKey])
+  @@map("feature_flags")
+}
+
+// ------------------------------------------------------------------------------
+// 12. Immutable Audit Logs
+// ------------------------------------------------------------------------------
+
+model AuditLog {
+  id             String    @id @default(dbgenerated("uuid_generate_v4()")) @db.Uuid
+  tenantId       String?   @map("tenant_id") @db.Uuid
+  actorUserId    String?   @map("actor_user_id") @db.Uuid
+  actorApiKeyId  String?   @map("actor_api_key_id") @db.Uuid
+  actorRole      UserRole? @map("actor_role")
+  action         String    @db.VarChar(120)
+  resourceType   String    @map("resource_type") @db.VarChar(80)
+  resourceId     String?   @map("resource_id") @db.VarChar(128)
+  ipAddress      String?   @map("ip_address") @db.VarChar(64)
+  userAgent      String?   @map("user_agent") @db.Text
+  requestId      String?   @map("request_id") @db.VarChar(64)
+  oldValuesJson  Json?     @map("old_values_json")
+  newValuesJson  Json?     @map("new_values_json")
+  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+
+  tenant      Tenant? @relation(fields: [tenantId], references: [id], onDelete: SetNull)
+  actorUser   User?   @relation("AuditActorUser", fields: [actorUserId], references: [id], onDelete: SetNull)
+  actorApiKey ApiKey? @relation("AuditActorApiKey", fields: [actorApiKeyId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt(sort: Desc)])
+  @@index([tenantId, resourceType, resourceId])
+  @@index([action, createdAt(sort: Desc)])
+  @@map("audit_logs")
+}
