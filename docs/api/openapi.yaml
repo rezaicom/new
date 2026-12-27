@@ -265,14 +265,21 @@ paths:
   /labels/export-pdf:
     post:
       tags: [Checkpoints & Labels]
-      summary: Generate printable PDF sheets (A4 Grid or Thermal 50x30mm / 80mm roll)
+      summary: Generate printable PDF sheets (format=a4 grid or format=thermal 50x30mm / 80mm roll) with Persian RTL Vazirmatn support
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [a4, thermal] }
+        - name: thermalSize
+          in: query
+          schema: { type: string, enum: ['50x30mm', '80mm'] }
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [checkpointIds, template]
+              required: [checkpointIds]
               properties:
                 checkpointIds:
                   type: array
@@ -311,10 +318,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/GuardActiveShiftBundle'
 
-  /patrols/sync-batch:
+  /patrol-logs/sync:
     post:
       tags: [Patrols & Anti-Fraud Sync]
-      summary: Idempotent ingestion of one or more patrol scans (online real-time or offline IndexedDB queue)
+      summary: Idempotent ingestion of offline/online patrol scans (alias /patrols/sync-batch)
       description: |
         Evaluates every queued scan against the Anti-Fraud Engine:
         1. HMAC QR / Barcode / NFC tag verification

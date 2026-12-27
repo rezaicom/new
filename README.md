@@ -64,6 +64,6 @@
 
 - [x] **Phase 1 — Repository Scaffolding & Infrastructure:** Monorepo layout, Docker Compose (PostGIS 16, Redis 7, NestJS, React PWA, Nginx), `.env.example`, GitHub Actions CI/CD.
 - [x] **Phase 2 — Multi-Tenant Database Schema, RLS & API Contract:** Prisma schema for all 13+ core models, PostgreSQL Row-Level Security migration, PostGIS spatial triggers, seed script, OpenAPI 3.1.0 contract, core NestJS tenant-isolation & anti-fraud utilities, PWA shell, and Android bridge contract.
-- [ ] **Phase 3 — Backend Business Modules:** Full JWT/API-Key Auth, CRUD endpoints, Anti-Fraud batch sync service, PDF Label generator (A4 Grid + Thermal 50×30mm / 80mm), BullMQ Webhook worker, and Cafe Bazaar / Myket receipt verifiers.
+- [x] **Phase 3 — Backend Business Modules:** Full JWT/API-Key Auth, RBAC + RLS CRUD endpoints, Anti-Fraud idempotent batch sync (`POST /api/v1/patrol-logs/sync`), Persian RTL PDF Label generator (A4 Grid + Thermal 50×30mm / 80mm with Vazirmatn), BullMQ Redis Webhook engine, and Cafe Bazaar / Myket verification endpoints.
 - [ ] **Phase 4 — Frontend RTL Persian PWA:** Admin Dashboard (Leaflet + Indoor Floor Plan pin editor + Print labels + Jalali compliance reports) & Guard Mobile View (Offline IndexedDB scanner, live watermarked camera, Incident/SOS).
 - [ ] **Phase 5 — Android Build Flavors:** Capacitor project generation, Kotlin Poolakey (`bazaar`) & Myket (`myket`) billing implementations, native NFC foreground dispatch, and signed release builds.
