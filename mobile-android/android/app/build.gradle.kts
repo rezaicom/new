@@ -34,7 +34,7 @@ android {
         versionCode = 1
         versionName = "1.0.0"
 
-        buildConfigField("String", "API_BASE_URL", "\"${secretProp("PARTO_API_BASE_URL").ifBlank { "https://api.partoguard.ir/api/v1" }}\"")
+        buildConfigField("String", "API_BASE_URL", "\"${secretProp("PARTO_API_BASE_URL").ifBlank { "https://guard.partosystemkhazar.com/api/v1" }}\"")
     }
 
     signingConfigs {
