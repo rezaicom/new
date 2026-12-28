@@ -1,72 +1,132 @@
-import { useEffect, useState } from 'react';
-import { getPartoBridge } from './lib/bridge/parto-native-bridge';
-import { offlineDb } from './lib/offline/patrol-db';
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import type { ReactNode } from 'react';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { ThemeProvider } from './context/ThemeContext';
+import { AppLayout } from './components/Layout';
+import { LoginPage } from './pages/LoginPage';
+import { DashboardPage } from './pages/DashboardPage';
+import { MapsPage } from './pages/MapsPage';
+import { LabelsPage } from './pages/LabelsPage';
+import { GuardShiftPage } from './pages/GuardShiftPage';
+import { GuardScanPage } from './pages/GuardScanPage';
+import { GuardIncidentsPage } from './pages/GuardIncidentsPage';
+import { ProfilePage } from './pages/ProfilePage';
+import { AboutPage } from './pages/AboutPage';
+
+function ProtectedRoute({ children }: { children: ReactNode }) {
+  const { user, loading } = useAuth();
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-300 flex items-center justify-center text-sm">
+        در حال بارگذاری سامانه پرتو گشت...
+      </div>
+    );
+  }
+  if (!user) return <Navigate to="/login" replace />;
+  return <AppLayout>{children}</AppLayout>;
+}
+
+function RoleHomeRedirect() {
+  const { user, loading } = useAuth();
+  if (loading) return null;
+  if (!user) return <Navigate to="/login" replace />;
+  return <Navigate to={user.role === 'GUARD' ? '/guard/shift' : '/dashboard'} replace />;
+}
+
+function AboutRouteWrapper() {
+  const { user } = useAuth();
+  if (user) {
+    return (
+      <AppLayout>
+        <AboutPage />
+      </AppLayout>
+    );
+  }
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 p-4 sm:p-8">
+      <AboutPage />
+    </div>
+  );
+}
 
 export function App() {
-  const [pendingScans, setPendingScans] = useState<number>(0);
-  const [isOnline, setIsOnline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? navigator.onLine : true,
-  );
-  const bridge = getPartoBridge();
-
-  useEffect(() => {
-    const updateStatus = () => setIsOnline(navigator.onLine);
-    window.addEventListener('online', updateStatus);
-    window.addEventListener('offline', updateStatus);
-
-    offlineDb.patrolQueue
-      .where('syncStatus')
-      .equals('PENDING')
-      .count()
-      .then(setPendingScans)
-      .catch(() => setPendingScans(0));
-
-    return () => {
-      window.removeEventListener('online', updateStatus);
-      window.removeEventListener('offline', updateStatus);
-    };
-  }, []);
-
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
-      <div className="max-w-xl w-full rounded-2xl border border-slate-800 bg-slate-900/80 p-8 shadow-2xl space-y-6">
-        <div className="flex items-center justify-between">
-          <div>
-            <h1 className="text-2xl font-extrabold text-emerald-400">پرتو گشت</h1>
-            <p className="text-sm text-slate-400 mt-1">
-              سامانه هوشمند مدیریت گشت و نگهبانی چندسازمانی (Parto Guard SaaS)
-            </p>
-          </div>
-          <span
-            className={`px-3 py-1 rounded-full text-xs font-semibold ${
-              isOnline
-                ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
-                : 'bg-amber-500/15 text-amber-300 border border-amber-500/30'
-            }`}
-          >
-            {isOnline ? 'آنلاین' : 'حالت آفلاین'}
-          </span>
-        </div>
+    <ThemeProvider>
+      <AuthProvider>
+        <BrowserRouter>
+          <Routes>
+            <Route path="/" element={<RoleHomeRedirect />} />
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="/about" element={<AboutRouteWrapper />} />
 
-        <div className="grid grid-cols-2 gap-4 text-sm">
-          <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-4">
-            <div className="text-slate-400">صف همگام‌سازی آفلاین</div>
-            <div className="text-xl font-bold mt-1">{pendingScans} رکورد در انتظار</div>
-          </div>
-          <div className="rounded-xl bg-slate-950/70 border border-slate-800 p-4">
-            <div className="text-slate-400">بستر اجرا</div>
-            <div className="text-xl font-bold mt-1">
-              {bridge.isNativeAndroid ? 'اپلیکیشن اندروید (NFC)' : 'وب اپلیکیشن (PWA)'}
-            </div>
-          </div>
-        </div>
-
-        <p className="text-xs text-slate-400 leading-6">
-          فاز ۱ و ۲ (زیرساخت، داکر، پایگاه‌داده PostGIS با ایزوله‌سازی RLS و قرارداد API) آماده است.
-          داشبورد مدیریتی، نقشه دوگانه (Leaflet + پلان داخلی)، چاپ برچسب QR/بارکد و رابط موبایل نگهبان
-          در فازهای بعدی بر همین هسته پیاده‌سازی می‌شوند.
-        </p>
-      </div>
-    </main>
+            <Route
+              path="/dashboard"
+              element={
+                <ProtectedRoute>
+                  <DashboardPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/reports"
+              element={
+                <ProtectedRoute>
+                  <DashboardPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/maps"
+              element={
+                <ProtectedRoute>
+                  <MapsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/labels"
+              element={
+                <ProtectedRoute>
+                  <LabelsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/guard/shift"
+              element={
+                <ProtectedRoute>
+                  <GuardShiftPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/guard/scan"
+              element={
+                <ProtectedRoute>
+                  <GuardScanPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/guard/incidents"
+              element={
+                <ProtectedRoute>
+                  <GuardIncidentsPage />
+                </ProtectedRoute>
+              }
+            />
+            <Route
+              path="/profile"
+              element={
+                <ProtectedRoute>
+                  <ProfilePage />
+                </ProtectedRoute>
+              }
+            />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Routes>
+        </BrowserRouter>
+      </AuthProvider>
+    </ThemeProvider>
   );
 }

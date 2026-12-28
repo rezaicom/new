@@ -6,3 +6,22 @@ html {
   font-family: 'Vazirmatn', system-ui, sans-serif;
   direction: rtl;
 }
+
+/* Custom thin scrollbars for RTL dashboards */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.35);
+  border-radius: 9999px;
+}
+
+/* Ensure Leaflet map controls stay below modals */
+.leaflet-container {
+  font-family: 'Vazirmatn', system-ui, sans-serif;
+  z-index: 1;
+}
