@@ -5,7 +5,7 @@
   "private": true,
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build:web": "npm --prefix ../frontend-pwa run build",
+    "build:web": "npm --prefix ../frontend-pwa run build -- --mode android",
     "sync": "npm run build:web && npx cap sync android",
     "build:bazaar": "npm run sync && cd android && ./gradlew bundleBazaarRelease",
     "build:bazaar:apk": "npm run sync && cd android && ./gradlew assembleBazaarRelease",
