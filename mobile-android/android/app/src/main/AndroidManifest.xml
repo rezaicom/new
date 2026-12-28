@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Network & Offline Sync -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Patrol Geofencing & Anti-Fraud GPS -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- QR/Barcode Scanning & Mandatory Live Patrol Photo -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- Hardware NFC Checkpoint Tag Scanning -->
+    <uses-permission android:name="android.permission.NFC" />
+
+    <!-- Flavor-specific Iranian Market Billing Permission (injected by Gradle) -->
+    <uses-permission android:name="${marketPermission}" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.nfc" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+
+    <application
+        android:allowBackup="false"
+        android:label="پرتو گشت"
+        android:supportsRtl="true"
+        android:usesCleartextTraffic="false">
+    </application>
+</manifest>

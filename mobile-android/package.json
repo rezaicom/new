@@ -1,0 +1,23 @@
+{
+  "name": "@parto-guard/mobile-android",
+  "version": "1.0.0",
+  "description": "Parto Guard (پرتو گشت) Android Capacitor Wrapper with Native NFC, Mock-GPS Detection, and Isolated Cafe Bazaar / Myket Flavors",
+  "private": true,
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build:web": "npm --prefix ../frontend-pwa run build",
+    "sync": "npm run build:web && npx cap sync android",
+    "build:bazaar": "npm run sync && cd android && ./gradlew bundleBazaarRelease",
+    "build:bazaar:apk": "npm run sync && cd android && ./gradlew assembleBazaarRelease",
+    "build:myket": "npm run sync && cd android && ./gradlew assembleMyketRelease",
+    "build:direct": "npm run sync && cd android && ./gradlew assembleDirectRelease"
+  },
+  "dependencies": {
+    "@capacitor/android": "^7.0.0",
+    "@capacitor/core": "^7.0.0"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^7.0.0",
+    "typescript": "^5.8.0"
+  }
+}
